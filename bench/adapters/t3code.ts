@@ -19,6 +19,7 @@ import {
   setJsonKeys,
   setenv,
   waitForPid,
+  waitForText,
   waitGone,
   writeTextFile,
   type PidHints,
@@ -61,9 +62,12 @@ const SEED_PATHS = [".t3/userdata"];
 // With the profile moved aside the app opened on the arena's new thread, with no onboarding.
 const DATA_DIRS = ["~/.t3/userdata", "~/Library/Application Support/t3code-v2"];
 const CLIENT_SETTINGS = "~/.t3/userdata/client-settings.json";
-// Pilot 2026-10-20: the factory `sidebarThreadSortOrder: updated_at` moves a thread when it is opened or answered, so
-// `thread.jump.N` (cmd+1 ... cmd+9) would open a different thread each A11 rep. `created_at` keeps the order fixed.
+// Creation order keeps visits from reordering threads within a section. A completion can still move a thread
+// from Working to the top of the active list.
 const CLIENT_SETTINGS_FIXED = { sidebarThreadSortOrder: "created_at" };
+const LONG_PROMPT = "replay:long-2000";
+const PIN_THREAD = "cmd+shift+p";
+const SEED_READ_S = 5; // Same window as A3 when opening a seed with a shortcut.
 
 const APP_HINTS: PidHints = { bundlePaths: [APP_PATH], names: [APP_NAME] };
 // The `t3` server is a child of the app; `t3 service install` would keep it alive after quit.
@@ -109,9 +113,10 @@ export interface T3CodeState {
   effort: string | null;
   pid: number | null;
   since: number;
+  a11: "seed-missing" | "pin-long" | null;
 }
 
-export const state: T3CodeState = { agent: "claude", model: null, effort: null, pid: null, since: 0 };
+export const state: T3CodeState = { agent: "claude", model: null, effort: null, pid: null, since: 0, a11: null };
 
 function pidOrZero(): number {
   return state.pid ?? 0;
@@ -126,6 +131,21 @@ function setTelemetry(ctx: AdapterContext): void {
 // this prefix.
 function sessionLogCwdPrefix(ctx: AdapterContext): string {
   return join(ctx.home, ".t3", "worktrees", basename(ctx.worktree));
+}
+
+// A11 has just opened an empty draft after a seed. Find the seed by its reply before pinning it.
+// T3 Code has nine jump shortcuts. A10 streams can finish ahead of the seed even during setup.
+async function pinSeed(ctx: AdapterContext): Promise<boolean> {
+  const region = t3code.calibration.threadRect;
+  if (region === null) return false;
+  for (let slot = 1; slot <= 9; slot++) {
+    await press(ctx, pidOrZero(), `cmd+${slot}`);
+    if (await waitForText(ctx, pidOrZero(), region, "unchanged", SEED_READ_S, { optional: true })) {
+      await press(ctx, pidOrZero(), PIN_THREAD);
+      return true;
+    }
+  }
+  return false;
 }
 
 export const t3code: Adapter = {
@@ -176,8 +196,7 @@ export const t3code: Adapter = {
       launch: [{ kind: "open", appPath: APP_PATH }],
       newThread,
       send: [{ kind: "enter" }],
-      // A11: `thread.jump.N` in ~/.t3/userdata/keybindings.json follows the sidebar, newest created first
-      // (CLIENT_SETTINGS_FIXED). The long thread is built last, so it is first; the next is an A10 "Seeded" thread.
+      // A11 pins the seed first and the long thread second. Each new pin goes to the top.
       longThread: [{ kind: "keys", combo: "cmd+1" }],
       shortThread: [{ kind: "keys", combo: "cmd+2" }],
     };
@@ -185,6 +204,7 @@ export const t3code: Adapter = {
   installCheck: () => checkApp(APP_NAME, APP_PATH),
   async reset(ctx: AdapterContext): Promise<void> {
     isRealRun(ctx);
+    state.a11 = null;
     const appPids = await pidsFor(ctx, APP_HINTS);
     quitApp(ctx, APP_NAME);
     const alive = await waitGone(ctx, appPids, QUIT_TIMEOUT_MS);
@@ -247,28 +267,44 @@ export const t3code: Adapter = {
   },
   async send(ctx: AdapterContext, text: string): Promise<void> {
     isRealRun(ctx);
+    state.a11 = null;
+    if (text === LONG_PROMPT) {
+      if (!(await pinSeed(ctx))) {
+        state.a11 = "seed-missing";
+        return;
+      }
+      await t3code.newThread(ctx);
+    }
     state.since = Date.now();
     await paste(ctx, pidOrZero(), text);
     await press(ctx, pidOrZero(), "enter");
+    if (text === LONG_PROMPT) state.a11 = "pin-long";
   },
   async waitDone(ctx: AdapterContext, timeoutMs: number): Promise<{ done: boolean; reason: string }> {
     isRealRun(ctx);
+    const a11 = state.a11;
+    state.a11 = null;
+    if (a11 === "seed-missing") return { done: false, reason: "A11 seed not found in the sidebar" };
+    let turn: { done: boolean; reason: string };
     if (ctx.dryRun) {
       ctx.log(
         planMessage("waitForEndOfTurn", [`agent=${state.agent}`, `cwd=${ctx.worktree}`, `timeoutMs=${timeoutMs}`]),
       );
-      return { done: true, reason: "dry run" };
+      turn = { done: true, reason: "dry run" };
+    } else {
+      turn = await waitForEndOfTurn({
+        ctx,
+        agent: state.agent,
+        cwd: ctx.worktree,
+        since: state.since || Date.now(),
+        timeoutMs,
+        pollMs: 2000,
+        cwdPrefix: sessionLogCwdPrefix(ctx),
+        idleFallback: false,
+      });
     }
-    return waitForEndOfTurn({
-      ctx,
-      agent: state.agent,
-      cwd: ctx.worktree,
-      since: state.since || Date.now(),
-      timeoutMs,
-      pollMs: 2000,
-      cwdPrefix: sessionLogCwdPrefix(ctx),
-      idleFallback: false,
-    });
+    if (turn.done && a11 === "pin-long") await press(ctx, pidOrZero(), PIN_THREAD);
+    return turn;
   },
   sessionLogCwdPrefix,
   async quit(ctx: AdapterContext): Promise<void> {
